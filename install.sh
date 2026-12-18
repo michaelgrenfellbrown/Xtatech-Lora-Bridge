@@ -83,7 +83,7 @@ sudo -u "$RUN_USER" bash -lc "
   pip install -r requirements.txt
 "
 
-echo "== Migrate configuration and configure web and terminal access tokens =="
+echo "== Migrate configuration and configure terminal access token =="
 sudo -u "$RUN_USER" "$APP_DIR/.venv/bin/python" - <<PY
 from pathlib import Path
 import secrets
@@ -110,10 +110,7 @@ terminal.setdefault("shell", "/bin/bash")
 terminal.setdefault("cwd", "$APP_DIR")
 terminal.setdefault("max_session_seconds", 3600)
 web = cfg.setdefault("web", {})
-web["require_token"] = True
-web_token = web.get("token")
-if not web_token or web_token == "changeme":
-    web["token"] = secrets.token_urlsafe(32)
+web["require_token"] = False
 mqtt = cfg.setdefault("mqtt", {})
 mqtt["qos"] = max(1, int(mqtt.get("qos", 0)))
 heartbeat = cfg.setdefault("heartbeat", {})

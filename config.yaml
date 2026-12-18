@@ -37,7 +37,7 @@ web:
   # Leave these empty for HTTP. Set both paths for local-only HTTPS.
   ssl_certfile: "certs/local.crt"
   ssl_keyfile: "certs/local.key"
-  require_token: true
+  require_token: false
   token: ""
 
 storage:
