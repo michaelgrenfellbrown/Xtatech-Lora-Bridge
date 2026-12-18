@@ -55,6 +55,8 @@ fi
 
 echo "== Remove systemd unit =="
 rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+systemctl disable --now xtatech-lora-backup.timer 2>/dev/null || true
+rm -f /etc/systemd/system/xtatech-lora-backup.timer /etc/systemd/system/xtatech-lora-backup.service
 systemctl daemon-reload
 systemctl reset-failed "${SERVICE_NAME}.service" || true
 

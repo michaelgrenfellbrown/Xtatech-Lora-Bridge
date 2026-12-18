@@ -11,9 +11,11 @@ mqtt:
   password: "mqttuser"
   client_id: "xtatech-lora-bridge"
   base_topic: "lora"
-  qos: 0
+  qos: 1
   retain: false
   gateway_id: "pi-zero2-gw01"
+  availability_topic: "lora/_gateway/pi-zero2-gw01/availability"
+  offline_queue_size: 1000
 
   discovery:
     enabled: false
@@ -35,8 +37,8 @@ web:
   # Leave these empty for HTTP. Set both paths for local-only HTTPS.
   ssl_certfile: "certs/local.crt"
   ssl_keyfile: "certs/local.key"
-  require_token: false
-  token: "changeme"
+  require_token: true
+  token: ""
 
 storage:
   ring_buffer_size: 300
@@ -46,12 +48,19 @@ heartbeat:
   enabled: true
   interval_s: 30
   topic: "lora/_gateway"   # base for gateway topics, final topic: <topic>/<gateway_id>/state
+  retain: true
+
+monitoring:
+  packet_stale_after_s: 1800  # Set above the longest expected sensor report interval.
+  node_stale_after_s: 1800
+  receiver_status_stale_after_s: 90
 
 watchdog:
   enabled: true
-  no_serial_data_s: 900     # reboot if no serial bytes for 15 min
-  require_port_missing: false  # if true, only reboot when /dev node missing
-  reboot: true
+  no_serial_data_s: 1800    # report stale packets; quiet sensors are not a host failure
+  warning_interval_s: 300
+  reboot_only_if_port_missing: true
+  reboot: false             # prefer alerts; do not reboot the Pi on LoRa silence
 
 terminal:
   enabled: true

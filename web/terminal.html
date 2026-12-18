@@ -60,7 +60,7 @@
   </section>
 
   <footer class="xt-footer">
-    <span>Xtatech LoRa Bridge · <span data-app-version>v2.1.0</span></span>
+    <span>Xtatech LoRa Bridge · <span data-app-version>v2.2.0</span></span>
     <span>Times in Africa/Johannesburg</span>
   </footer>
 </main>
@@ -99,8 +99,8 @@ function connectTerminal() {
   disconnectTerminal();
   sawSocketError = false;
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${window.location.host}/ws/terminal?token=${encodeURIComponent(token)}`);
-  ws.onopen = () => append('[connected]\n');
+  ws = new WebSocket(`${proto}://${window.location.host}/ws/terminal`);
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token }));
   ws.onmessage = (event) => append(event.data);
   ws.onclose = () => append(sawSocketError ? '\n[connection closed after websocket error]\n' : '\n[disconnected]\n');
   ws.onerror = () => {

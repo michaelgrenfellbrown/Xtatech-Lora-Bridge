@@ -1,0 +1,208 @@
+# Example Home Assistant automations for the default gateway topics and IDs.
+# Include from automations.yaml or copy the entries into the UI automation editor.
+- id: xtatech_gateway_offline_alert
+  alias: Xtatech LoRa gateway offline
+  mode: single
+  triggers:
+    - trigger: mqtt
+      topic: lora/_gateway/pi-zero2-gw01/availability
+      payload: offline
+      id: offline
+    - trigger: mqtt
+      topic: lora/_gateway/pi-zero2-gw01/availability
+      payload: online
+      id: online
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: offline
+          sequence:
+            - action: persistent_notification.create
+              data:
+                notification_id: xtatech_gateway_offline
+                title: LoRa gateway offline
+                message: The Raspberry Pi bridge lost its MQTT connection or stopped unexpectedly.
+        - conditions:
+            - condition: trigger
+              id: online
+          sequence:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: xtatech_gateway_offline
+
+- id: xtatech_gateway_data_stale_alert
+  alias: Xtatech LoRa data stale
+  mode: single
+  triggers:
+    - trigger: template
+      value_template: >-
+        {% set value = states('sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_last_serial_rx') %}
+        {{ value not in ['unknown', 'unavailable', 'none', ''] and
+           (as_timestamp(now()) - as_timestamp(value, 0)) > 1800 }}
+      for:
+        minutes: 2
+      id: stale
+    - trigger: template
+      value_template: >-
+        {% set value = states('sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_last_serial_rx') %}
+        {{ value not in ['unknown', 'unavailable', 'none', ''] and
+           (as_timestamp(now()) - as_timestamp(value, 0)) <= 1800 }}
+      id: recovered
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: stale
+          sequence:
+            - action: persistent_notification.create
+              data:
+                notification_id: xtatech_lora_data_stale
+                title: LoRa sensor data is stale
+                message: No accepted sensor packet has reached the gateway for over 30 minutes. Check the diagnostics page, receiver heartbeat, transmitter schedule, and RF link.
+        - conditions:
+            - condition: trigger
+              id: recovered
+          sequence:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: xtatech_lora_data_stale
+
+- id: xtatech_lora_node_stale_alert
+  alias: Xtatech individual LoRa node stale
+  mode: single
+  triggers:
+    - trigger: template
+      value_template: >-
+        {% set ids = ['sensor.lora_aqia01_aqia01_last_seen', 'sensor.lora_aqua02_aqua02_last_seen',
+          'sensor.lora_aqua03_aqua03_last_seen', 'sensor.lora_aqua04_aqua04_last_seen',
+          'sensor.lora_aqua05_aqua05_last_seen', 'sensor.lora_aqua06_aqua06_last_seen',
+          'sensor.lora_aqua07_aqua07_last_seen', 'sensor.lora_aqua08_aqua08_last_seen',
+          'sensor.lora_aqua09_aqua09_last_seen', 'sensor.lora_aqua010_aqua010_last_seen',
+          'sensor.lora_aqua011_aqua011_last_seen', 'sensor.lora_aqua12_aqua12_last_seen',
+          'sensor.lora_aqua013_aqua013_last_seen', 'sensor.lora_aqua101_aqua101_last_seen',
+          'sensor.lora_lux01_lux01_last_seen'] %}
+        {% set ns = namespace(stale=[]) %}
+        {% for entity in ids %}
+          {% set value = states(entity) %}
+          {% if value in ['unknown', 'unavailable', 'none', ''] or (as_timestamp(now()) - as_timestamp(value, 0)) > 1800 %}
+            {% set ns.stale = ns.stale + [entity] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.stale | length > 0 }}
+      for:
+        minutes: 2
+      id: stale
+    - trigger: template
+      value_template: >-
+        {% set ids = ['sensor.lora_aqia01_aqia01_last_seen', 'sensor.lora_aqua02_aqua02_last_seen',
+          'sensor.lora_aqua03_aqua03_last_seen', 'sensor.lora_aqua04_aqua04_last_seen',
+          'sensor.lora_aqua05_aqua05_last_seen', 'sensor.lora_aqua06_aqua06_last_seen',
+          'sensor.lora_aqua07_aqua07_last_seen', 'sensor.lora_aqua08_aqua08_last_seen',
+          'sensor.lora_aqua09_aqua09_last_seen', 'sensor.lora_aqua010_aqua010_last_seen',
+          'sensor.lora_aqua011_aqua011_last_seen', 'sensor.lora_aqua12_aqua12_last_seen',
+          'sensor.lora_aqua013_aqua013_last_seen', 'sensor.lora_aqua101_aqua101_last_seen',
+          'sensor.lora_lux01_lux01_last_seen'] %}
+        {% set ns = namespace(stale=[]) %}
+        {% for entity in ids %}
+          {% set value = states(entity) %}
+          {% if value in ['unknown', 'unavailable', 'none', ''] or (as_timestamp(now()) - as_timestamp(value, 0)) > 1800 %}
+            {% set ns.stale = ns.stale + [entity] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.stale | length == 0 }}
+      id: recovered
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: stale
+          sequence:
+            - action: persistent_notification.create
+              data:
+                notification_id: xtatech_lora_node_stale
+                title: LoRa sensor nodes are missing
+                message: At least one configured node has not reported within 30 minutes, or has not reported since Home Assistant started. Check this notification's automation template and adjust the stale interval to the expected sensor reporting schedule.
+        - conditions:
+            - condition: trigger
+              id: recovered
+          sequence:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: xtatech_lora_node_stale
+
+- id: xtatech_gateway_low_disk_alert
+  alias: Xtatech LoRa gateway low disk space
+  mode: single
+  triggers:
+    - trigger: numeric_state
+      entity_id: sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_disk_free_percent
+      below: 10
+      for:
+        minutes: 5
+      id: low
+    - trigger: numeric_state
+      entity_id: sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_disk_free_percent
+      above: 12
+      id: recovered
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: low
+          sequence:
+            - action: persistent_notification.create
+              data:
+                notification_id: xtatech_gateway_low_disk
+                title: LoRa gateway disk space low
+                message: The Raspberry Pi root filesystem has less than 10% free space. Check logs, backups, and available storage before it fills.
+        - conditions:
+            - condition: trigger
+              id: recovered
+          sequence:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: xtatech_gateway_low_disk
+
+- id: xtatech_heltec_receiver_health_alert
+  alias: Xtatech Heltec receiver health
+  mode: single
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_receiver_alive
+      to: "off"
+      for:
+        minutes: 2
+      id: receiver_missing
+    - trigger: state
+      entity_id: binary_sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_receiver_radio_ok
+      to: "off"
+      for:
+        minutes: 2
+      id: radio_failed
+    - trigger: state
+      entity_id:
+        - binary_sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_receiver_alive
+        - binary_sensor.lora_gateway_pi_zero2_gw01_pi_zero2_gw01_receiver_radio_ok
+      to: "on"
+      id: recovered
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id:
+                - receiver_missing
+                - radio_failed
+          sequence:
+            - action: persistent_notification.create
+              data:
+                notification_id: xtatech_heltec_receiver
+                title: Heltec receiver needs attention
+                message: The receiver heartbeat is missing or its SX1262 radio has failed. Check USB power, receiver firmware, antenna, and radio configuration.
+        - conditions:
+            - condition: trigger
+              id: recovered
+          sequence:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: xtatech_heltec_receiver

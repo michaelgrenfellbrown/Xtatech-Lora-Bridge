@@ -99,19 +99,19 @@ ls -l /dev/serial/by-id/
 
 Set `serial.port` to the full path shown, or use a device path such as `/dev/ttyACM0` or `/dev/ttyUSB0`. Use the baud rate required by your receiver.
 
-### Disable automatic reboots while setting up
+### Packet freshness and watchdog
 
-The supplied configuration enables a watchdog that can reboot the machine after 900 seconds (15 minutes) without serial bytes, even if the serial port exists. During initial setup, change the existing setting to:
+The bridge now separates serial-port presence, Heltec receiver heartbeat, and accepted sensor packet freshness. The default watchdog reports stale packets and does not reboot the Pi, since sensors may report infrequently. Set `monitoring.packet_stale_after_s` and `monitoring.node_stale_after_s` longer than the normal reporting interval for your slowest sensors.
 
 ```yaml
 watchdog:
-  enabled: false
-  no_serial_data_s: 900
-  require_port_missing: false
-  reboot: true
+  enabled: true
+  no_serial_data_s: 1800
+  reboot_only_if_port_missing: true
+  reboot: false
 ```
 
-Enable it later only if automatic reboots suit your receiver's normal transmission interval.
+The installer preserves your existing `config.yaml`, adds new defaults, enables the authenticated web login, raises MQTT delivery to QoS 1, and leaves host reboot disabled. If you explicitly enable host reboot later, keep `reboot_only_if_port_missing: true` and set a threshold above the longest expected sensor interval.
 
 ### Web access
 
@@ -123,11 +123,11 @@ web:
   port: 8088
   ssl_certfile: "certs/local.crt"
   ssl_keyfile: "certs/local.key"
-  require_token: false
-  token: "changeme"
+  require_token: true
+  token: ""
 ```
 
-Keep access on a trusted local network. The default web interface does not require a token and includes administrative operations. If enabling `web.require_token`, replace `web.token` with a strong private value. The local terminal has a separate token; the installer generates it when the configured terminal token is empty or `changeme`.
+The web UI requires a token after installation. The installer generates a private random web token and a separate terminal token. Read the `web.token` and, when needed, `terminal.token` values from `/opt/xtatech-lora-bridge/config.yaml` over SSH, then sign in at `/login`. Keep the HTTPS interface on a trusted network. For off-site access, use a private VPN such as Tailscale or WireGuard; do not forward port 8088 directly from the public internet. The local terminal has its own token and still requires web login.
 
 ## 4. Install and start the service
 
@@ -142,12 +142,14 @@ The installer:
 - Installs Python 3, virtual environment support, pip, Git, OpenSSL, CA certificates, MQTT clients, and NetworkManager.
 - Copies the application and configuration into `/opt/xtatech-lora-bridge`.
 - Creates a Python virtual environment and installs `requirements.txt`.
-- Generates a self-signed HTTPS certificate and configures the local terminal token.
+- Generates a self-signed HTTPS certificate and private random web and terminal tokens.
 - Adds your user to the `dialout` group for serial access.
 - Disables system sleep, disables NetworkManager Wi-Fi power saving, and restarts NetworkManager. A remote connection may briefly drop.
 - Adds `usbcore.autosuspend=-1` to the Raspberry Pi boot command line when a supported boot command-line file exists.
 - Grants the service user passwordless access to the reboot command and to the installer at the expected Downloads checkout path.
 - Enables and starts the `xtatech-lora-bridge` systemd service, including automatic startup after reboot.
+- Preserves the installed MQTT and serial configuration when updating, fills missing settings from defaults, and keeps authenticated web access enabled.
+- Installs a daily backup timer for the bridge configuration and HTTPS certificates in `~/xtatech-lora-backups`.
 
 After a successful installation, reboot once to apply group membership and any boot configuration change:
 
@@ -178,8 +180,28 @@ Useful pages:
 | `/metrics` | System metrics |
 | `/ssh` | SSH status |
 | `/terminal` | Local shell terminal; requires its separate terminal token |
+| `/healthz` | Public process-liveness check for an independent uptime monitor |
+| `/readyz` | Readiness check; returns HTTP 503 if MQTT, serial, receiver, or sensor freshness is degraded |
 
 The SSH page does not install an SSH server. If remote SSH access is required, enable it separately in your OS.
+
+### Remote access and data flow alerts
+
+For remote management, install Tailscale on the Pi and on your admin device, sign both into the same private tailnet, and open `https://<PI_TAILNET_IP>:8088`. Alternatively, configure WireGuard on your router or a dedicated VPN host and allow bridge access only over that private network. Keep SSH key based and disable password SSH login after confirming key access works. The bridge UI has token login; use the generated token and avoid sharing it.
+
+Run a separate uptime monitor (for example, Uptime Kuma on another always-on host) over that private network against `/healthz` and `/readyz`. `/healthz` checks that the app process responds; `/readyz` also checks MQTT, USB serial, the Heltec status heartbeat, and whether packets are within the configured freshness window. Monitoring from another host can notify you when the Pi itself loses power or network access.
+
+The bridge publishes its heartbeat to `lora/_gateway/<gateway_id>/state` and retained availability to `lora/_gateway/<gateway_id>/availability`. An MQTT Last Will marks the gateway `offline` if the process or network disappears; normal shutdown publishes `offline` directly. Sensor messages use QoS 1 and are placed in a bounded in-memory queue while MQTT is down, then sent after reconnection. Sensor readings remain non-retained so an old value is not mistaken for fresh data after a restart. The queue defaults to 1,000 messages; messages older than a Pi restart are not persisted, and messages beyond the queue limit are counted as dropped.
+
+Copy [automations-lora.yaml](home_assistant/automations-lora.yaml) into Home Assistant's automation configuration to get gateway-offline, receiver-health, low-disk, gateway-data-stale, and individual-node-stale notifications. Its 30-minute thresholds are examples; change them to exceed each node's normal report interval. The individual-node automation assumes the node entity IDs generated by this project. Replace `persistent_notification.create` with your preferred mobile or email notification action if desired.
+
+The `/diagnostics` page distinguishes an open USB port, the Heltec firmware heartbeat, and fresh sensor packets. The receiver reports LoRa packet count, radio restart count, last RSSI/SNR, and its own uptime. A nonzero radio restart count with a missing packet points toward RF settings, transmitter schedule, antenna, or sensor power; a missing receiver heartbeat points toward USB or receiver firmware.
+
+### Backups, power, and restore
+
+The daily systemd timer stores private archives in `~/xtatech-lora-backups`, retaining the last 30 days. Archives contain `config.yaml`, the local HTTPS certificate and private key, and the installed revision marker. Copy the backup directory to another machine or NAS regularly; local backups alone do not protect against SD card failure or theft.
+
+To restore on a replacement Pi, install the bridge, stop the service, extract the latest archive into `/opt/xtatech-lora-bridge`, restore ownership to the service user, then start the service. Preserve the archive's restrictive permissions because it includes MQTT credentials and the HTTPS private key. Use a UPS sized for both the Pi and network equipment (router/access point and MQTT broker if local) to cover brief outages; configure the UPS to shut down the Pi cleanly before its battery is exhausted.
 
 Check recent application logs:
 
@@ -302,7 +324,7 @@ Configuration edits must remain valid YAML. If either configured TLS file is mis
 
 ### Machine reboots every 15 minutes
 
-Disable `watchdog.enabled` in `/opt/xtatech-lora-bridge/config.yaml` and restart the service. The supplied watchdog threshold is 900 seconds without serial bytes; increase it if your receiver normally remains silent longer.
+The current default does not reboot the Pi for missing LoRa data. Check `watchdog.reboot` and set it to `false`; then restart the bridge. Use the `/diagnostics` page to distinguish a missing serial port, missing Heltec heartbeat, stale packets, and MQTT disconnection.
 
 ## 9. Uninstall
 
@@ -314,19 +336,19 @@ sed -i 's/\r$//' uninstall.sh
 sudo bash uninstall.sh
 ```
 
-This stops and disables the service, removes its unit and sudoers rule, removes the Wi-Fi power-saving override, and unmasks the system sleep targets. It keeps the Downloads checkout and installed OS packages. It also leaves the service user's `dialout` membership and any `usbcore.autosuspend=-1` boot option in place.
+This stops and disables the bridge and backup timer, removes their units and sudoers rule, removes the Wi-Fi power-saving override, and unmasks the system sleep targets. It keeps the Downloads checkout, installed OS packages, and backup archives in `~/xtatech-lora-backups`. It also leaves the service user's `dialout` membership and any `usbcore.autosuspend=-1` boot option in place.
 
 To also delete the Downloads checkout, use `sudo bash uninstall.sh --purge-downloads` instead. This deletes that source folder and any local edits in it.
 
 ## 10. Consolidated project record — 3 November 2026
 
-This record combines the current project files, all 14 local Git commits, and the three available project chats: “Ignore unknown node entries”, “Find Linux installation command”, and “Add LoRa MQTT entities”. It is a technical handover and work summary, not a verbatim transcript of every historical conversation. Earlier work is recovered from source and Git where chat details are unavailable. App version: **2.0.2**. Local Git HEAD at export: **3db7fda**; this is not a claim about the current remote or the version running on the Pi.
+This section began as a technical handover on 3 November 2026. The current local bridge version is **2.2.0**; historical Git and chat details below are not a claim about the deployed Pi or remote repository.
 
 ### System and data flow
 
 ```text
 LoRa sensor nodes
-    -> LoRa receiver (receiver firmware is external to this repository)
+    -> Heltec HTIT-WSL_V3 receiver (Arduino sketch in this repository)
     -> USB/serial, normally 115200 baud, 8N1, no flow control
     -> Python bridge on Linux / Raspberry Pi
     -> MQTT broker
@@ -336,7 +358,7 @@ Python bridge -> HTTPS web interface, live packets/logs,
                  serial diagnostics, metrics, configuration, service controls
 ```
 
-The repository implements the serial-to-MQTT gateway and its management interface. LoRa radio settings, transmitter flashing, probe calibration, and receiver firmware must be handled in their respective hardware projects.
+The repository includes the Heltec HTIT-WSL_V3 868 MHz receiver sketch as well as the serial-to-MQTT gateway. Sensor transmitter firmware and probe calibration remain in their respective hardware projects.
 
 ### Completed bridge and management work
 
@@ -345,6 +367,9 @@ The repository implements the serial-to-MQTT gateway and its management interfac
 - Added JSON extraction, automatic key/value parsing, and explicit raw mode. Numeric and boolean key/value fields are converted where supported. The default maximum processed line length is 4096 characters.
 - Added configurable node-ID lookup using `ID`, `id`, `device_id`, `node`, `devEui`, `deveui`, and `name`. ID-key matching is case-insensitive; the resulting node ID retains its value's casing.
 - Added MQTT state publication, optional Home Assistant discovery, and gateway heartbeat publication. Existing payload timestamps are preserved; `ts` and UTC `ts_iso` are added when absent. RSSI can be extracted from serial text when it is missing from the payload.
+- Added MQTT QoS 1 publishing, a retained availability topic with Last Will, and a bounded in-memory queue for broker interruptions.
+- Added separate serial-port, receiver-heartbeat, radio-ready, and packet-freshness health signals; a USB receiver heartbeat reports LoRa count, radio restarts, RSSI/SNR, and uptime.
+- Added authenticated web login, health/readiness endpoints, stale-data and node-age reporting, daily configuration/certificate backups, and Home Assistant alert examples.
 - Added live packet/log WebSocket streams, bounded in-memory packet and log buffers (defaults: 300 and 800), latest-node data, node removal, and sorted node display. These buffers are not persistent historical storage.
 - Added web configuration view/save/apply, service restart, system reboot, SSH status, system metrics, and a local shell terminal with its own token and session limit.
 - Added CPU/load/temperature, memory/swap, disk, network, process, and Raspberry Pi throttling metrics where the host supports them.
@@ -370,24 +395,24 @@ Rejected lines remain visible in serial diagnostics/logs and count as parse drop
 
 Node topics are case-sensitive. The manual YAML was corrected to match capitalized IDs. Changing `mqtt.base_topic`, `mqtt.gateway_id`, or `heartbeat.topic` also requires updating the manual generator/YAML and any dashboard references.
 
-The default heartbeat interval is 30 seconds. The gateway payload includes `gateway_id`, `heartbeat_ts`, `heartbeat_iso`, `uptime_s`, `ip`, `mqtt_connected`, `serial_ok`, `last_serial_rx_ts`, `last_serial_rx_iso`, `nodes_seen`, and `last_serial_error`. Nodes seen is an in-process count of distinct accepted node IDs, not a count of currently online transmitters.
+The default heartbeat interval is 30 seconds. The gateway payload includes MQTT availability, serial port status, receiver heartbeat/radio state, packet age/freshness, stale node IDs, MQTT offline queue depth/drop count, free disk, and the previous heartbeat fields. Nodes seen remains an in-process count of distinct accepted node IDs, not a count of currently online transmitters.
 
 Historical MQTT Explorer evidence supplied on 28 October 2026 showed the gateway connected to MQTT with serial OK, one node seen, and Lux01 publishing readings. This was a historical observation, not a live check performed for this export.
 
 ### Home Assistant manual MQTT configuration
 
-The current manual integration contains **129 entities**: 127 sensors and two binary sensors across 15 sensor nodes and one gateway.
+The generated manual integration contains **145 entities**: 139 sensors and six binary sensors across 15 sensor nodes and one gateway.
 
 | Device group | Exact MQTT node IDs | Entities per device | Payload fields |
 | --- | --- | --- | --- |
 | Buried probes | `Aqia01`, `Aqua02`, `Aqua03`, `Aqua04`, `Aqua05`, `Aqua06`, `Aqua07`, `Aqua08`, `Aqua09`, `Aqua010`, `Aqua011`, `Aqua012`, `Aqua013` | 8 | `bat`, `temp`, `humi`, `PH`, `SLEEP`, `COUNT`, `rssi`, `ts_iso` |
 | Above-ground probe | `Aqua101` | 9 | `bat`, `temp`, `humi`, `eco2`, `lux`, `SLEEP`, `COUNT`, `rssi`, `ts_iso` |
-| Lux sensor | `Lux01` | 8 | Same above-ground fields except RSSI |
-| Gateway | `pi-zero2-gw01` | 8 | MQTT connected, serial OK, heartbeat, uptime, IP, last serial RX, nodes seen, last serial error |
+| Lux sensor | `Lux01` | 9 | Same above-ground fields, including receiver-measured `rssi` |
+| Gateway | `pi-zero2-gw01` | 23 | Availability, MQTT/serial/receiver/radio/packet health, heartbeat, receiver metrics, MQTT queue, disk space, uptime, IP, and last serial data |
 
 `Aqia01` is the actual configured spelling, not `Aqua01`. The topic ID `Aqua012` uses the dashboard/entity slug `aqua12` for compatibility. Preserve these conventions unless you deliberately migrate the existing entities.
 
-Lux01's eight entities were added to both `generate_mqtt_yaml.py` and `mqtt.yaml` on 28 October 2026. No RSSI entity was added because its supplied payload did not contain RSSI.
+The Heltec receiver now adds receiver-measured RSSI to JSON packets, so Lux01's manual MQTT entities include RSSI as well as its other readings.
 
 To use the manual configuration:
 
@@ -435,6 +460,9 @@ The current probe view has no Lux01 row and omits Aqua08 even though both have M
 | `config.yaml` | Runtime settings; configure broker, serial, web, heartbeat, watchdog, terminal |
 | `requirements.txt` | Pinned Python dependencies |
 | `install.sh` | Debian-family installer and systemd setup |
+| `ops/` | Daily private configuration backup script and systemd timer |
+| `home_assistant/automations-lora.yaml` | Gateway offline, stale sensor, and low-disk notification examples |
+| `heltec_htit_wsl_v3_receiver/` | Arduino IDE sketch and setup for the Heltec HTIT-WSL_V3 receiver |
 | `uninstall.sh` | Service/application removal and optional Downloads purge |
 | `generate-local-https-cert.sh` | Standalone self-signed certificate helper |
 | `serial_probe.py` | Raw serial diagnostics command |

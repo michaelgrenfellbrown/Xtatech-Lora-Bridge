@@ -1,5 +1,6 @@
 import asyncio
 import getpass
+import hmac
 import json
 import os
 import re
@@ -7,11 +8,14 @@ import shlex
 import shutil
 import socket
 import subprocess
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, List
+from urllib.parse import quote
 
 import serial
 from serial.tools import list_ports
@@ -20,7 +24,7 @@ import paho.mqtt.client as mqtt
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -28,7 +32,7 @@ CONFIG_PATH = BASE_DIR / "config.yaml"
 WEB_DIR = BASE_DIR / "web"
 # Systemd unit name; must match install.sh (xtatech-lora-bridge.service)
 SERVICE_NAME = "xtatech-lora-bridge.service"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 GITHUB_REPO_URL = "https://github.com/michaelgrenfellbrown/Xtatech-Lora-Bridge.git"
 REPO_CLONE_TARGET = Path.home() / "Downloads" / "Xtatech Lora Bridge"
 REPO_CLONE_LOG = Path.home() / "Downloads" / "xtatech-lora-bridge-clone.log"
@@ -42,6 +46,7 @@ NODE_NAME_KEYS = {"name", "node_name", "nodename"}
 BOOT_TS = time.time()
 CLONE_PROC: Optional[subprocess.Popen] = None
 INSTALL_PROC: Optional[subprocess.Popen] = None
+LOGIN_FAILURES: Dict[str, Dict[str, float]] = {}
 
 INSTALL_STAGES = [
     ("== Xtatech LoRa Bridge installer", 5, "Starting installer"),
@@ -50,9 +55,10 @@ INSTALL_STAGES = [
     ("== Copy files into", 30, "Copying app files"),
     ("== Create local HTTPS certificate if missing ==", 40, "Checking HTTPS certificate"),
     ("== Create venv and install Python requirements ==", 50, "Installing Python requirements"),
-    ("== Configure local terminal token ==", 62, "Configuring terminal"),
-    ("== Serial permissions ==", 68, "Updating serial permissions"),
-    ("== Disable system sleep targets", 74, "Disabling sleep"),
+    ("== Migrate configuration and configure web and terminal access tokens ==", 62, "Securing and migrating configuration"),
+    ("== Install daily configuration backup timer ==", 66, "Installing daily backups"),
+    ("== Serial permissions ==", 70, "Updating serial permissions"),
+    ("== Disable system sleep targets", 75, "Disabling sleep"),
     ("== Disable USB autosuspend", 80, "Disabling USB autosuspend"),
     ("== Disable Wi-Fi power saving ==", 84, "Disabling Wi-Fi power saving"),
     ("== Allow service user", 88, "Configuring sudo permissions"),
@@ -750,6 +756,9 @@ class RuntimeStats:
         self.serial_lines_seen: int = 0
         self.serial_packets_parsed: int = 0
         self.serial_parse_drops: int = 0
+        self.receiver_status: Dict[str, Any] = {}
+        self.receiver_status_ts: float = 0.0
+        self.last_stale_warning_ts: float = 0.0
         self.nodes_seen: Dict[str, float] = {}
 
     def mark_serial_open(self, port: str):
@@ -779,6 +788,10 @@ class RuntimeStats:
     def mark_serial_parse_drop(self):
         self.serial_parse_drops += 1
 
+    def mark_receiver_status(self, payload: Dict[str, Any]) -> None:
+        self.receiver_status = payload
+        self.receiver_status_ts = now_ts()
+
     def mark_serial_error(self, err: str, port_ok: bool):
         self.last_serial_port_ok = port_ok
         self.last_serial_error = err
@@ -796,6 +809,11 @@ class DiscoveryPublisher:
         self.prefix = str(disc.get("prefix", "homeassistant")).strip()
         self.expire_after = int(disc.get("expire_after_s", 0) or 0)
         self.republish_interval = int(disc.get("republish_interval_s", 0) or 0)
+        mqtt_cfg = cfg.get("mqtt", {}) or {}
+        gateway_id = str(mqtt_cfg.get("gateway_id") or socket.gethostname())
+        heartbeat = cfg.get("heartbeat", {}) or {}
+        base = str(heartbeat.get("topic", f"{mqtt_cfg.get('base_topic', 'lora').rstrip('/')}/_gateway")).rstrip("/")
+        self.availability_topic = str(mqtt_cfg.get("availability_topic") or f"{base}/{gateway_id}/availability")
         self._last: Dict[str, float] = {}
         self._gw_last: float = 0.0
 
@@ -806,6 +824,18 @@ class DiscoveryPublisher:
         self.prefix = str(disc.get("prefix", "homeassistant")).strip()
         self.expire_after = int(disc.get("expire_after_s", 0) or 0)
         self.republish_interval = int(disc.get("republish_interval_s", 0) or 0)
+        mqtt_cfg = cfg.get("mqtt", {}) or {}
+        gateway_id = str(mqtt_cfg.get("gateway_id") or socket.gethostname())
+        heartbeat = cfg.get("heartbeat", {}) or {}
+        base = str(heartbeat.get("topic", f"{mqtt_cfg.get('base_topic', 'lora').rstrip('/')}/_gateway")).rstrip("/")
+        self.availability_topic = str(mqtt_cfg.get("availability_topic") or f"{base}/{gateway_id}/availability")
+
+    def _add_availability(self, payload: Dict[str, Any]) -> None:
+        payload["availability"] = [{
+            "topic": self.availability_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+        }]
 
     def _topic(self, component: str, object_id: str) -> str:
         return f"{self.prefix}/{component}/{object_id}/config"
@@ -835,6 +865,17 @@ class DiscoveryPublisher:
             ("heartbeat", "Heartbeat", None, "timestamp", None, "heartbeat_iso"),
             ("uptime", "Uptime", "s", None, "measurement", "uptime_s"),
             ("nodes_seen", "Nodes Seen", None, None, "measurement", "nodes_seen"),
+            ("packet_age", "Last Packet Age", "s", None, "measurement", "packet_age_s"),
+            ("serial_line_age", "Last Serial Line Age", "s", None, "measurement", "serial_line_age_s"),
+            ("receiver_status_age", "Receiver Status Age", "s", None, "measurement", "receiver_status_age_s"),
+            ("receiver_packets", "LoRa Packets Received", None, None, "total_increasing", "receiver.rx_packets"),
+            ("receiver_restarts", "Receiver Radio Restarts", None, None, "total_increasing", "receiver.radio_restarts"),
+            ("receiver_rssi", "Receiver RSSI", "dBm", "signal_strength", "measurement", "receiver.last_rssi_dbm"),
+            ("receiver_snr", "Receiver SNR", "dB", None, "measurement", "receiver.last_snr_db"),
+            ("mqtt_queue", "MQTT Offline Queue", None, None, "measurement", "mqtt_offline_queue_depth"),
+            ("mqtt_queue_dropped", "MQTT Offline Queue Dropped", None, None, "total_increasing", "mqtt_offline_queue_dropped"),
+            ("disk_free_percent", "Disk Free", "%", None, "measurement", "disk_free_percent"),
+            ("disk_free_bytes", "Disk Free Bytes", "B", None, "measurement", "disk_free_bytes"),
         ]
 
         for key, suffix, unit, devcls, stcls, json_key in sensors:
@@ -855,6 +896,7 @@ class DiscoveryPublisher:
             if self.expire_after > 0:
                 payload["expire_after"] = self.expire_after
 
+            self._add_availability(payload)
             self.client.publish(
                 self._topic("sensor", object_id),
                 json.dumps(payload, separators=(",", ":")),
@@ -864,7 +906,10 @@ class DiscoveryPublisher:
 
         bin_sensors = [
             ("mqtt_connected", "MQTT Connected", "mqtt_connected"),
-            ("serial_ok", "Serial OK", "serial_ok"),
+            ("serial_ok", "Serial Port Open", "serial_port_ok"),
+            ("packet_fresh", "Packet Fresh", "packet_fresh"),
+            ("receiver_alive", "Heltec Receiver Alive", "receiver_alive"),
+            ("receiver_radio_ok", "Heltec Radio Ready", "receiver_radio_ok"),
         ]
         for key, name, json_key in bin_sensors:
             object_id = f"{gateway_id.lower()}_{key}"
@@ -875,12 +920,28 @@ class DiscoveryPublisher:
                 "value_template": f"{{{{ 'ON' if value_json.{json_key} else 'OFF' }}}}",
                 "device": device,
             }
+            self._add_availability(payload)
             self.client.publish(
                 self._topic("binary_sensor", object_id),
                 json.dumps(payload, separators=(",", ":")),
                 qos=0,
                 retain=True,
             )
+
+        availability_payload = {
+            "name": f"{gateway_id} Gateway Available",
+            "unique_id": f"lora_gateway_{gateway_id.lower()}_availability",
+            "state_topic": self.availability_topic,
+            "payload_on": "online",
+            "payload_off": "offline",
+            "device": device,
+        }
+        self.client.publish(
+            self._topic("binary_sensor", f"{gateway_id.lower()}_availability"),
+            json.dumps(availability_payload, separators=(",", ":")),
+            qos=1,
+            retain=True,
+        )
 
         self._gw_last = now
         self._log("INFO", f"MQTT discovery published for gateway: {gateway_id}")
@@ -933,6 +994,7 @@ class DiscoveryPublisher:
             if self.expire_after > 0:
                 payload["expire_after"] = self.expire_after
 
+            self._add_availability(payload)
             self.client.publish(
                 self._topic("sensor", object_id),
                 json.dumps(payload, separators=(",", ":")),
@@ -949,6 +1011,9 @@ class MqttPublisher:
         self.cfg = cfg
         self.logs = logs
         self._connected = False
+        self._pending_lock = threading.Lock()
+        self._pending = deque(maxlen=max(1, int((cfg.get("mqtt", {}) or {}).get("offline_queue_size", 1000))))
+        self._dropped_while_offline = 0
 
         self.client = mqtt.Client(
             client_id=cfg["mqtt"]["client_id"],
@@ -960,6 +1025,12 @@ class MqttPublisher:
         pw = cfg["mqtt"].get("password")
         if user:
             self.client.username_pw_set(user, pw)
+
+        hb_cfg = cfg.get("heartbeat", {}) or {}
+        gw_id = str(cfg["mqtt"].get("gateway_id") or socket.gethostname())
+        hb_base = str(hb_cfg.get("topic", f"{cfg['mqtt']['base_topic'].rstrip('/')}/_gateway")).rstrip("/")
+        self.availability_topic = str(cfg["mqtt"].get("availability_topic") or f"{hb_base}/{gw_id}/availability")
+        self.client.will_set(self.availability_topic, payload="offline", qos=1, retain=True)
 
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
@@ -980,6 +1051,9 @@ class MqttPublisher:
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
         self._connected = (reason_code == 0)
         self._log("INFO" if self._connected else "WARN", f"MQTT connect result: {reason_code}")
+        if self._connected:
+            client.publish(self.availability_topic, payload="online", qos=1, retain=True)
+            self._flush_pending()
 
     def _on_disconnect(self, client, userdata, reason_code, properties=None):
         self._connected = False
@@ -993,6 +1067,10 @@ class MqttPublisher:
 
     def stop(self) -> None:
         try:
+            if self._connected:
+                info = self.client.publish(self.availability_topic, payload="offline", qos=1, retain=True)
+                info.wait_for_publish(timeout=2)
+                self.client.disconnect()
             self.client.loop_stop()
         except Exception:
             pass
@@ -1000,12 +1078,35 @@ class MqttPublisher:
     def connected(self) -> bool:
         return self._connected
 
+    def _queue_offline(self, topic: str, encoded: str, qos: int, retain: bool) -> None:
+        with self._pending_lock:
+            if len(self._pending) == self._pending.maxlen:
+                self._dropped_while_offline += 1
+            self._pending.append((topic, encoded, qos, retain))
+
+    def _flush_pending(self) -> None:
+        with self._pending_lock:
+            pending = list(self._pending)
+            self._pending.clear()
+        for index, (topic, encoded, qos, retain) in enumerate(pending):
+            info = self.client.publish(topic, encoded, qos=qos, retain=retain)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                with self._pending_lock:
+                    for item in reversed(pending[index:]):
+                        self._pending.appendleft(item)
+                self._log("WARN", f"MQTT reconnect queue flush paused at {topic}: rc={info.rc}")
+                return
+
     def publish_state(self, topic: str, payload: Dict[str, Any], retain: Optional[bool] = None) -> None:
-        if not self._connected:
-            return
         qos = int(self.cfg["mqtt"].get("qos", 0))
         retain_final = bool(self.cfg["mqtt"].get("retain", False)) if retain is None else bool(retain)
-        self.client.publish(topic, json.dumps(payload, separators=(",", ":")), qos=qos, retain=retain_final)
+        encoded = json.dumps(payload, separators=(",", ":"))
+        if not self._connected:
+            self._queue_offline(topic, encoded, qos, retain_final)
+            return
+        info = self.client.publish(topic, encoded, qos=qos, retain=retain_final)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            self._queue_offline(topic, encoded, qos, retain_final)
 
     def status(self) -> Dict[str, Any]:
         return {
@@ -1014,6 +1115,9 @@ class MqttPublisher:
             "port": int(self.cfg["mqtt"]["port"]),
             "base_topic": self.cfg["mqtt"]["base_topic"],
             "gateway_id": self.cfg["mqtt"].get("gateway_id", ""),
+            "availability_topic": self.availability_topic,
+            "offline_queue_depth": len(self._pending),
+            "offline_queue_dropped": self._dropped_while_offline,
         }
 
 
@@ -1207,6 +1311,17 @@ class SerialBridge:
                 self.stats.mark_serial_line(line)
                 await self.logs.add("SERIAL", line)
 
+                if line.startswith("#RXSTAT "):
+                    try:
+                        receiver_status = json.loads(line[8:])
+                        if isinstance(receiver_status, dict):
+                            self.stats.mark_receiver_status(receiver_status)
+                    except (json.JSONDecodeError, ValueError):
+                        await self.logs.add("WARN", f"Invalid receiver status line: {line[:200]}")
+                    continue
+                if line.startswith("#"):
+                    continue
+
                 payload = parse_serial_line(line, mode)
                 if payload is None:
                     self.stats.mark_serial_parse_drop()
@@ -1265,7 +1380,18 @@ def auth_ok(request: Request) -> bool:
     if not web.get("require_token", False):
         return True
     token = str(web.get("token", ""))
-    return request.query_params.get("token") == token
+    supplied = request.cookies.get("xtatech_session", "")
+    return bool(token) and hmac.compare_digest(str(supplied), token)
+
+
+def websocket_auth_ok(ws: WebSocket) -> bool:
+    cfg = runtime.get("cfg") or {}
+    web = cfg.get("web", {}) or {}
+    if not web.get("require_token", False):
+        return True
+    token = str(web.get("token", ""))
+    supplied = ws.cookies.get("xtatech_session", "")
+    return bool(token) and hmac.compare_digest(str(supplied), token)
 
 
 def no_cache_html(text: str) -> HTMLResponse:
@@ -1341,6 +1467,15 @@ async def heartbeat_task(cfg: Dict[str, Any], mqtt_pub: MqttPublisher, logs: Log
         if enabled and mqtt_pub.connected():
             uptime = int(now_ts() - BOOT_TS)
             nodes_seen = len(stats.nodes_seen)
+            packet_age_s = int(now_ts() - stats.last_serial_rx_ts) if stats.last_serial_rx_ts else None
+            serial_line_age_s = int(now_ts() - stats.last_serial_line_ts) if stats.last_serial_line_ts else None
+            monitoring = current_cfg.get("monitoring", {}) or {}
+            stale_after_s = int(monitoring.get("packet_stale_after_s", 1800))
+            node_stale_after_s = int(monitoring.get("node_stale_after_s", stale_after_s))
+            receiver_stale_s = int(monitoring.get("receiver_status_stale_after_s", 90))
+            receiver_status_age_s = int(now_ts() - stats.receiver_status_ts) if stats.receiver_status_ts else None
+            receiver_radio_ok = bool(receiver_status.get("radio_ok")) if (receiver_status := dict(stats.receiver_status)) else False
+            disk = shutil.disk_usage("/")
             payload = {
                 "gateway_id": gw_id,
                 "heartbeat_ts": now_ts(),
@@ -1348,30 +1483,50 @@ async def heartbeat_task(cfg: Dict[str, Any], mqtt_pub: MqttPublisher, logs: Log
                 "uptime_s": uptime,
                 "ip": get_ip(),
                 "mqtt_connected": mqtt_pub.connected(),
-                "serial_ok": bool(stats.last_serial_port_ok),
+                "serial_ok": bool(stats.last_serial_port_ok),  # Backward-compatible alias for port open.
+                "serial_port_ok": bool(stats.last_serial_port_ok),
+                "packet_fresh": packet_age_s is not None and packet_age_s <= stale_after_s,
+                "packet_stale_after_s": stale_after_s,
+                "packet_age_s": packet_age_s,
+                "stale_nodes": [node_id for node_id, seen_ts in stats.nodes_seen.items() if now_ts() - seen_ts > node_stale_after_s],
+                "node_stale_after_s": node_stale_after_s,
+                "serial_line_age_s": serial_line_age_s,
+                "receiver_alive": receiver_status_age_s is not None and receiver_status_age_s <= receiver_stale_s,
+                "receiver_status_age_s": receiver_status_age_s,
                 "last_serial_rx_ts": stats.last_serial_rx_ts or None,
                 "last_serial_rx_iso": stats.last_serial_rx_iso or None,
+                "last_serial_line_ts": stats.last_serial_line_ts or None,
+                "receiver": receiver_status,
+                "receiver_radio_ok": receiver_radio_ok,
                 "nodes_seen": nodes_seen,
+                "mqtt_offline_queue_depth": len(mqtt_pub._pending),
+                "mqtt_offline_queue_dropped": mqtt_pub._dropped_while_offline,
+                "disk_free_percent": round((disk.free / disk.total * 100.0), 1) if disk.total else None,
+                "disk_free_bytes": disk.free,
                 "last_serial_error": stats.last_serial_error or "",
             }
             mqtt_pub.discovery.maybe_publish_gateway(gw_id, state_topic)
-            mqtt_pub.publish_state(state_topic, payload, retain=False)
+            mqtt_pub.publish_state(state_topic, payload, retain=bool(hb.get("retain", True)))
 
-        if bool(wd.get("enabled", False)) and bool(wd.get("reboot", False)):
-            no_data_s = int(wd.get("no_serial_data_s", 900))
-            require_port_missing = bool(wd.get("require_port_missing", False))
+        wd = current_cfg.get("watchdog", {}) or {}
+        if bool(wd.get("enabled", True)):
+            no_data_s = int(wd.get("no_serial_data_s", 1800))
             last_rx = stats.last_serial_rx_ts
-            port = str(current_cfg.get("serial", {}).get("port", ""))
+            packet_stale = not last_rx or (now_ts() - last_rx) > no_data_s
+            warning_interval_s = int(wd.get("warning_interval_s", 300))
+            if packet_stale and now_ts() - stats.last_stale_warning_ts >= max(warning_interval_s, interval_s):
+                stats.last_stale_warning_ts = now_ts()
+                age = int(now_ts() - last_rx) if last_rx else None
+                await logs.add("WARN", f"DATA STALE: no accepted sensor packet for {age if age is not None else 'unknown'}s; check receiver heartbeat, transmitter interval, and RF link")
 
-            if last_rx > 0 and (now_ts() - last_rx) > no_data_s:
+            # Reboot only when explicitly enabled and the serial device itself is missing.
+            if packet_stale and bool(wd.get("reboot", False)) and bool(wd.get("reboot_only_if_port_missing", True)):
+                port = str(stats.active_serial_port or current_cfg.get("serial", {}).get("port", ""))
                 port_missing = port.startswith("/dev/") and not Path(port).exists()
-                if (not require_port_missing) or port_missing:
-                    await logs.add("ERROR", f"WATCHDOG: no serial data for {int(now_ts() - last_rx)}s. Rebooting...")
+                if port_missing:
+                    await logs.add("ERROR", f"WATCHDOG: serial device {port} is missing while data is stale. Rebooting...")
                     try:
-                        subprocess.run(
-                            ["/usr/bin/sudo", "/usr/bin/systemctl", "reboot"],
-                            check=False,
-                        )
+                        subprocess.run(["/usr/bin/sudo", "/usr/bin/systemctl", "reboot"], check=False)
                     except Exception as e:
                         await logs.add("ERROR", f"WATCHDOG reboot failed: {e!r}")
 
@@ -1433,8 +1588,74 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+
+@app.middleware("http")
+async def require_web_login(request: Request, call_next):
+    cfg = runtime.get("cfg") or {}
+    web = cfg.get("web", {}) or {}
+    open_paths = {"/login", "/api/login", "/healthz", "/readyz", "/static/app.css", "/static/app.js", "/static/xtatech.png", "/static/xtatech-mark.png"}
+    if web.get("require_token", False) and request.url.path not in open_paths and not auth_ok(request):
+        if request.method in {"GET", "HEAD"} and not request.url.path.startswith("/api/"):
+            next_path = quote(request.url.path, safe="/")
+            return RedirectResponse(f"/login?next={next_path}", status_code=303)
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return await call_next(request)
+
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    cfg = runtime.get("cfg") or {}
+    web = cfg.get("web", {}) or {}
+    if not web.get("require_token", False):
+        return HTMLResponse("Web login is not enabled.", status_code=400)
+    next_path = request.query_params.get("next", "/")
+    if not next_path.startswith("/") or next_path.startswith("//"):
+        next_path = "/"
+    next_json = json.dumps(next_path).replace("<", "\\u003c")
+    return HTMLResponse(f'''<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Xtatech Bridge Login</title><style>body{{font:16px system-ui;background:#101820;color:#eef;padding:10vh 1rem}}main{{max-width:24rem;margin:auto;background:#1c2933;padding:2rem;border-radius:12px}}input,button{{box-sizing:border-box;width:100%;padding:.8rem;margin-top:.8rem}}button{{cursor:pointer}}#error{{color:#ff9090}}</style></head><body><main><h1>LoRa Bridge</h1><p>Enter the web access token from config.yaml.</p><form id="login"><input id="token" type="password" autocomplete="current-password" required autofocus><button>Sign in</button><p id="error" role="alert"></p></form></main><script>document.getElementById('login').addEventListener('submit',async e=>{{e.preventDefault();const r=await fetch('/api/login',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token:document.getElementById('token').value}})}});if(r.ok)location.href={next_json};else document.getElementById('error').textContent='Invalid token';}});</script></body></html>''')
+
+
+@app.post("/api/login")
+async def login_submit(request: Request):
+    cfg = runtime.get("cfg") or {}
+    web = cfg.get("web", {}) or {}
+    if not web.get("require_token", False):
+        return {"ok": True}
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid request"}, status_code=400)
+    expected = str(web.get("token", ""))
+    supplied = str(body.get("token", "")) if isinstance(body, dict) else ""
+    client_ip = request.client.host if request.client else "unknown"
+    attempt = LOGIN_FAILURES.get(client_ip, {})
+    if attempt.get("locked_until", 0) > now_ts():
+        return JSONResponse({"error": "too many failed attempts; retry later"}, status_code=429)
+    if not expected or not hmac.compare_digest(supplied, expected):
+        count = int(attempt.get("count", 0)) + 1 if now_ts() - attempt.get("window_start", now_ts()) < 600 else 1
+        window_start = attempt.get("window_start", now_ts()) if count > 1 else now_ts()
+        LOGIN_FAILURES[client_ip] = {
+            "count": count,
+            "window_start": window_start,
+            "locked_until": now_ts() + 300 if count >= 5 else 0,
+        }
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    LOGIN_FAILURES.pop(client_ip, None)
+    response = JSONResponse({"ok": True})
+    response.set_cookie("xtatech_session", expected, httponly=True, secure=web_scheme(cfg) == "https", samesite="strict", max_age=86400, path="/")
+    return response
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    if not auth_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("xtatech_session", path="/")
+    return response
 
 
 async def build_status_payload() -> Dict[str, Any]:
@@ -1447,6 +1668,12 @@ async def build_status_payload() -> Dict[str, Any]:
         {"node_id": node_id, "last_seen_ts": ts, "age_s": int(now_ts() - ts)}
         for node_id, ts in sorted(stats.nodes_seen.items(), key=lambda item: item[1], reverse=True)
     ]
+    monitoring = cfg.get("monitoring", {}) or {}
+    packet_age_s = int(now_ts() - stats.last_serial_rx_ts) if stats.last_serial_rx_ts else None
+    receiver_age_s = int(now_ts() - stats.receiver_status_ts) if stats.receiver_status_ts else None
+    packet_stale_after_s = int(monitoring.get("packet_stale_after_s", 1800))
+    node_stale_after_s = int(monitoring.get("node_stale_after_s", packet_stale_after_s))
+    receiver_stale_after_s = int(monitoring.get("receiver_status_stale_after_s", 90))
 
     return {
         "controller": {
@@ -1470,6 +1697,17 @@ async def build_status_payload() -> Dict[str, Any]:
             "last_serial_rx_ts": stats.last_serial_rx_ts,
             "last_serial_rx_iso": stats.last_serial_rx_iso,
             "serial_ok": stats.last_serial_port_ok,
+            "serial_port_ok": stats.last_serial_port_ok,
+            "serial_line_age_s": int(now_ts() - stats.last_serial_line_ts) if stats.last_serial_line_ts else None,
+            "packet_age_s": packet_age_s,
+            "packet_stale_after_s": packet_stale_after_s,
+            "packet_fresh": packet_age_s is not None and packet_age_s <= packet_stale_after_s,
+            "stale_nodes": [node_id for node_id, seen_ts in stats.nodes_seen.items() if now_ts() - seen_ts > node_stale_after_s],
+            "node_stale_after_s": node_stale_after_s,
+            "receiver_status": dict(stats.receiver_status),
+            "receiver_status_age_s": receiver_age_s,
+            "receiver_alive": receiver_age_s is not None and receiver_age_s <= receiver_stale_after_s,
+            "receiver_radio_ok": bool(stats.receiver_status.get("radio_ok", False)),
             "active_serial_port": stats.active_serial_port,
             "serial_candidates": stats.serial_candidates,
             "serial_candidate_details": stats.serial_candidate_details,
@@ -1483,6 +1721,34 @@ async def build_status_payload() -> Dict[str, Any]:
             "uptime_s": int(now_ts() - BOOT_TS),
         },
     }
+
+
+@app.get("/healthz")
+async def healthz():
+    # Process liveness endpoint for an independent monitor on another host.
+    return {"status": "ok", "version": APP_VERSION}
+
+
+@app.get("/readyz")
+async def readyz():
+    status = await build_status_payload()
+    runtime_status = status["runtime"]
+    mqtt_connected = bool(status.get("mqtt", {}).get("connected"))
+    serial_port_ok = bool(runtime_status.get("serial_port_ok"))
+    receiver_alive = bool(runtime_status.get("receiver_alive"))
+    packet_fresh = bool(runtime_status.get("packet_fresh"))
+    receiver_radio_ok = bool(runtime_status.get("receiver_radio_ok"))
+    healthy = mqtt_connected and serial_port_ok and receiver_alive and receiver_radio_ok and packet_fresh
+    body = {
+        "status": "ready" if healthy else "degraded",
+        "mqtt_connected": mqtt_connected,
+        "serial_port_ok": serial_port_ok,
+        "receiver_alive": receiver_alive,
+        "receiver_radio_ok": receiver_radio_ok,
+        "packet_fresh": packet_fresh,
+        "packet_age_s": runtime_status.get("packet_age_s"),
+    }
+    return JSONResponse(body, status_code=200 if healthy else 503)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -2011,6 +2277,9 @@ async def api_reboot_system(request: Request):
 @app.websocket("/ws")
 async def ws_payload(ws: WebSocket):
     await ws.accept()
+    if not websocket_auth_ok(ws):
+        await ws.close(code=1008)
+        return
     async with ws_payload_lock:
         ws_payload_clients.append(ws)
 
@@ -2028,6 +2297,9 @@ async def ws_payload(ws: WebSocket):
 @app.websocket("/ws/logs")
 async def ws_logs(ws: WebSocket):
     await ws.accept()
+    if not websocket_auth_ok(ws):
+        await ws.close(code=1008)
+        return
     async with ws_log_lock:
         ws_log_clients.append(ws)
 
@@ -2055,9 +2327,19 @@ def terminal_allowed(token: str) -> bool:
 
 @app.websocket("/ws/terminal")
 async def websocket_terminal(ws: WebSocket):
-    token = ws.query_params.get("token", "")
     await ws.accept()
 
+    if not websocket_auth_ok(ws):
+        await ws.send_text("Web login required. Sign in and reload this page.\r\n")
+        await ws.close()
+        return
+
+    try:
+        auth_message = await asyncio.wait_for(ws.receive_text(), timeout=10)
+        auth_payload = json.loads(auth_message)
+        token = str(auth_payload.get("token", "")) if isinstance(auth_payload, dict) and auth_payload.get("type") == "auth" else ""
+    except Exception:
+        token = ""
     if not terminal_allowed(token):
         await ws.send_text("Terminal access denied. Check terminal.enabled and terminal.token in config.yaml.\r\n")
         await ws.close()

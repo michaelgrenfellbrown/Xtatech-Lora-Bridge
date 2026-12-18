@@ -39,17 +39,20 @@ NODES = [
     ("Aqua012", "aqua12", "LoRa Sensor Node", BURIED_FIELDS),
     ("Aqua013", "aqua013", "LoRa Sensor Node", BURIED_FIELDS),
     ("Aqua101", "aqua101", "LoRa Above Ground Sensor Node", ABOVE_GROUND_FIELDS),
-    # Lux01 does not publish RSSI in its state payload.
-    ("Lux01", "lux01", "LoRa Above Ground Sensor Node",
-     [field for field in ABOVE_GROUND_FIELDS if field[-1] != "rssi"]),
+    ("Lux01", "lux01", "LoRa Above Ground Sensor Node", ABOVE_GROUND_FIELDS),
 ]
 
 GATEWAY_ID = "pi-zero2-gw01"
 GATEWAY_STATE_TOPIC = f"lora/_gateway/{GATEWAY_ID}/state"
+GATEWAY_AVAILABILITY_TOPIC = f"lora/_gateway/{GATEWAY_ID}/availability"
 GATEWAY_ENTITY_PREFIX = "lora_gateway_pi_zero2_gw01_pi_zero2_gw01"
 GATEWAY_BINARY_SENSORS = [
+    ("Gateway Available", "availability", "__availability__"),
     ("MQTT Connected", "mqtt_connected", "mqtt_connected"),
-    ("Serial OK", "serial_ok", "serial_ok"),
+    ("Serial Port Open", "serial_ok", "serial_port_ok"),
+    ("Packet Fresh", "packet_fresh", "packet_fresh"),
+    ("Heltec Receiver Alive", "receiver_alive", "receiver_alive"),
+    ("Heltec Radio Ready", "receiver_radio_ok", "receiver_radio_ok"),
 ]
 GATEWAY_SENSORS = [
     ("Heartbeat", "heartbeat", "heartbeat_iso", "timestamp", None, None),
@@ -58,6 +61,17 @@ GATEWAY_SENSORS = [
     ("Last Serial RX", "last_serial_rx", "last_serial_rx_iso", "timestamp", None, None),
     ("Nodes Seen", "nodes_seen", "nodes_seen", None, "measurement", None),
     ("Last Serial Error", "last_serial_error", "last_serial_error", None, None, None),
+    ("Last Packet Age", "packet_age", "packet_age_s", None, "measurement", "s"),
+    ("Last Serial Line Age", "serial_line_age", "serial_line_age_s", None, "measurement", "s"),
+    ("Receiver Status Age", "receiver_status_age", "receiver_status_age_s", None, "measurement", "s"),
+    ("LoRa Packets Received", "receiver_packets", "receiver.rx_packets", None, "total_increasing", None),
+    ("Receiver Radio Restarts", "receiver_restarts", "receiver.radio_restarts", None, "total_increasing", None),
+    ("Receiver RSSI", "receiver_rssi", "receiver.last_rssi_dbm", "signal_strength", "measurement", "dBm"),
+    ("Receiver SNR", "receiver_snr", "receiver.last_snr_db", None, "measurement", "dB"),
+    ("MQTT Offline Queue", "mqtt_queue", "mqtt_offline_queue_depth", None, "measurement", None),
+    ("MQTT Offline Queue Dropped", "mqtt_queue_dropped", "mqtt_offline_queue_dropped", None, "total_increasing", None),
+    ("Disk Free", "disk_free_percent", "disk_free_percent", None, "measurement", "%"),
+    ("Disk Free Bytes", "disk_free_bytes", "disk_free_bytes", None, "measurement", "B"),
 ]
 
 
@@ -98,6 +112,7 @@ def build_yaml() -> str:
             lines.append(f'    unique_id: "lora_{node_slug}_{unique_suffix}"')
             lines.append(f'    default_entity_id: "sensor.{prefix}_{object_suffix}"')
             lines.append(f'    state_topic: "lora/{node}/state"')
+            append_gateway_availability(lines)
             lines.append(f'    value_template: "{{{{ value_json.{json_key} | default(None) }}}}"')
             lines.append("    force_update: true")
             if devcls:
@@ -134,8 +149,14 @@ def append_gateway_binary_sensors(lines: list[str]) -> None:
         lines.append(f'  - name: "{GATEWAY_ID} {label}"')
         lines.append(f'    unique_id: "lora_gateway_{GATEWAY_ID}_{suffix}"')
         lines.append(f'    default_entity_id: "binary_sensor.{GATEWAY_ENTITY_PREFIX}_{suffix}"')
-        lines.append(f'    state_topic: "{GATEWAY_STATE_TOPIC}"')
-        lines.append(f'    value_template: "{{{{ \'ON\' if value_json.{json_key} | default(false) else \'OFF\' }}}}"')
+        if json_key == "__availability__":
+            lines.append(f'    state_topic: "{GATEWAY_AVAILABILITY_TOPIC}"')
+            lines.append('    payload_on: "online"')
+            lines.append('    payload_off: "offline"')
+        else:
+            lines.append(f'    state_topic: "{GATEWAY_STATE_TOPIC}"')
+            lines.append(f'    value_template: "{{{{ \'ON\' if value_json.{json_key} | default(false) else \'OFF\' }}}}"')
+            append_gateway_availability(lines)
         if index == 0:
             append_gateway_device(lines)
         else:
@@ -149,6 +170,7 @@ def append_gateway_sensors(lines: list[str]) -> None:
         lines.append(f'    default_entity_id: "sensor.{GATEWAY_ENTITY_PREFIX}_{suffix}"')
         lines.append(f'    state_topic: "{GATEWAY_STATE_TOPIC}"')
         lines.append(f'    value_template: "{{{{ value_json.{json_key} | default(None) }}}}"')
+        append_gateway_availability(lines)
         if devcls:
             lines.append(f"    device_class: {devcls}")
         if stcls:
@@ -156,6 +178,13 @@ def append_gateway_sensors(lines: list[str]) -> None:
         if unit:
             lines.append(f'    unit_of_measurement: "{unit}"')
         lines.append("    device: *device_gateway_pi_zero2_gw01")
+
+
+def append_gateway_availability(lines: list[str]) -> None:
+    lines.append("    availability:")
+    lines.append(f'      - topic: "{GATEWAY_AVAILABILITY_TOPIC}"')
+    lines.append('        payload_available: "online"')
+    lines.append('        payload_not_available: "offline"')
 
 
 if __name__ == "__main__":

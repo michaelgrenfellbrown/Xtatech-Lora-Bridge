@@ -16,13 +16,13 @@
       var mqtt = j.mqtt || {};
       var rt = j.runtime || {};
       setPill('xt_health_mqtt', mqtt.connected ? 'ok' : 'bad', mqtt.connected ? 'MQTT' : 'MQTT offline');
-      var age = rt.last_serial_rx_ts ? (Date.now() / 1000 - Number(rt.last_serial_rx_ts)) : null;
-      var serialState = !rt.serial_ok ? 'bad' : (age !== null && age > 900 ? 'warn' : 'ok');
-      setPill('xt_health_serial', serialState, rt.serial_ok ? 'Serial' : 'Serial down');
+      var fresh = !!rt.packet_fresh;
+      var serialState = !rt.serial_port_ok ? 'bad' : (fresh ? 'ok' : 'warn');
+      setPill('xt_health_serial', serialState, !rt.serial_port_ok ? 'Serial down' : (fresh ? 'Data fresh' : 'Data stale'));
       var mqttEl = document.getElementById('xt_health_mqtt');
       if (mqttEl) mqttEl.title = mqtt.connected ? 'Connected to ' + mqtt.host + ':' + mqtt.port : 'Disconnected';
       var serEl = document.getElementById('xt_health_serial');
-      if (serEl) serEl.title = rt.active_serial_port ? 'Active port ' + rt.active_serial_port : (rt.last_serial_error || 'No serial port');
+      if (serEl) serEl.title = rt.active_serial_port ? 'Port ' + rt.active_serial_port + '; last packet age: ' + (rt.packet_age_s ?? 'unknown') + 's; Heltec receiver ' + (rt.receiver_alive ? 'alive' : 'not reporting') : (rt.last_serial_error || 'No serial port');
     } catch (e) {
       setPill('xt_health_mqtt', '', 'MQTT');
       setPill('xt_health_serial', '', 'Serial');

@@ -35,7 +35,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cp -f "$SCRIPT_DIR/app.py" "$APP_DIR/app.py"
 cp -f "$SCRIPT_DIR/serial_probe.py" "$APP_DIR/serial_probe.py"
 cp -f "$SCRIPT_DIR/requirements.txt" "$APP_DIR/requirements.txt"
-cp -f "$SCRIPT_DIR/config.yaml" "$APP_DIR/config.yaml"
+if [[ ! -f "$APP_DIR/config.yaml" ]]; then
+  cp -f "$SCRIPT_DIR/config.yaml" "$APP_DIR/config.yaml"
+fi
 cp -f "$SCRIPT_DIR/web/index.html" "$APP_DIR/web/index.html"
 cp -f "$SCRIPT_DIR/web/diagnostics.html" "$APP_DIR/web/diagnostics.html"
 cp -f "$SCRIPT_DIR/web/services.html" "$APP_DIR/web/services.html"
@@ -81,7 +83,7 @@ sudo -u "$RUN_USER" bash -lc "
   pip install -r requirements.txt
 "
 
-echo "== Configure local terminal token =="
+echo "== Migrate configuration and configure web and terminal access tokens =="
 sudo -u "$RUN_USER" "$APP_DIR/.venv/bin/python" - <<PY
 from pathlib import Path
 import secrets
@@ -89,6 +91,16 @@ import yaml
 
 config_path = Path("$APP_DIR/config.yaml")
 cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+defaults = yaml.safe_load(Path("$SCRIPT_DIR/config.yaml").read_text(encoding="utf-8")) or {}
+
+def add_missing(target, default):
+    for key, value in default.items():
+        if key not in target:
+            target[key] = value
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            add_missing(target[key], value)
+
+add_missing(cfg, defaults)
 terminal = cfg.setdefault("terminal", {})
 terminal.setdefault("enabled", True)
 token = terminal.get("token")
@@ -97,8 +109,47 @@ if not token or token == "changeme":
 terminal.setdefault("shell", "/bin/bash")
 terminal.setdefault("cwd", "$APP_DIR")
 terminal.setdefault("max_session_seconds", 3600)
+web = cfg.setdefault("web", {})
+web["require_token"] = True
+web_token = web.get("token")
+if not web_token or web_token == "changeme":
+    web["token"] = secrets.token_urlsafe(32)
+mqtt = cfg.setdefault("mqtt", {})
+mqtt["qos"] = max(1, int(mqtt.get("qos", 0)))
+heartbeat = cfg.setdefault("heartbeat", {})
+heartbeat["retain"] = True
+default_mqtt = defaults.get("mqtt", {})
+default_heartbeat = defaults.get("heartbeat", {})
+old_default_availability = f"{str(default_heartbeat.get('topic', 'lora/_gateway')).rstrip('/')}/{default_mqtt.get('gateway_id', 'gateway')}/availability"
+if mqtt.get("availability_topic") == old_default_availability:
+    mqtt["availability_topic"] = f"{str(heartbeat.get('topic', 'lora/_gateway')).rstrip('/')}/{mqtt.get('gateway_id', 'gateway')}/availability"
+monitoring = cfg.setdefault("monitoring", {})
+monitoring.setdefault("packet_stale_after_s", 1800)
+monitoring.setdefault("node_stale_after_s", monitoring["packet_stale_after_s"])
+monitoring.setdefault("receiver_status_stale_after_s", 90)
+watchdog = cfg.setdefault("watchdog", {})
+watchdog["reboot"] = False
+watchdog["reboot_only_if_port_missing"] = True
+watchdog.setdefault("warning_interval_s", 300)
 config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 PY
+
+echo "== Install daily configuration backup timer =="
+install -m 0755 "$SCRIPT_DIR/ops/backup.sh" "$APP_DIR/backup.sh"
+cat >/etc/systemd/system/xtatech-lora-backup.service <<EOF
+[Unit]
+Description=Back up Xtatech LoRa Bridge configuration and certificates
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+Environment=APP_DIR=${APP_DIR}
+Environment=BACKUP_DIR=${RUN_HOME}/xtatech-lora-backups
+ExecStart=${APP_DIR}/backup.sh
+EOF
+install -m 0644 "$SCRIPT_DIR/ops/xtatech-lora-backup.timer" /etc/systemd/system/xtatech-lora-backup.timer
+systemctl daemon-reload
+systemctl enable --now xtatech-lora-backup.timer
 
 echo "== Serial permissions =="
 usermod -aG dialout "$RUN_USER" || true
@@ -149,6 +200,7 @@ WorkingDirectory=${APP_DIR}
 ExecStart=${APP_DIR}/.venv/bin/python ${APP_DIR}/app.py
 Restart=always
 RestartSec=2
+TimeoutStopSec=20
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

@@ -61,7 +61,9 @@
         <div class="status-item"><div class="label">Configured port</div><div id="configured_serial" class="value">-</div></div>
         <div class="status-item"><div class="label">Active port</div><div id="active_serial" class="value">-</div></div>
         <div class="status-item"><div class="label">Last packet</div><div id="last_serial" class="value">-</div><div id="last_serial_age" class="sub"></div></div>
-        <div class="status-item"><div class="label">Serial link</div><div id="serial_ok" class="value">-</div></div>
+        <div class="status-item"><div class="label">USB serial port</div><div id="serial_ok" class="value">-</div></div>
+        <div class="status-item"><div class="label">Data freshness</div><div id="packet_freshness" class="value">-</div></div>
+        <div class="status-item"><div class="label">Heltec receiver</div><div id="receiver_health" class="value">-</div></div>
       </div>
     </div>
 
@@ -106,7 +108,7 @@
   </div>
 
   <footer class="xt-footer">
-    <span>Xtatech LoRa Bridge · <span data-app-version>v2.1.0</span></span>
+    <span>Xtatech LoRa Bridge · <span data-app-version>v2.2.0</span></span>
     <span>Times in Africa/Johannesburg</span>
   </footer>
 </main>
@@ -181,10 +183,18 @@ function renderStatus(j) {
   document.getElementById('gateway_id').textContent = mqtt.gateway_id || '-';
   document.getElementById('configured_serial').textContent = `${serial.port || '-'} @ ${serial.baud || '-'}`
   document.getElementById('active_serial').textContent = rt.active_serial_port ? `${rt.active_serial_port} @ ${serial.baud || '-'}` : '-';
-  setBool('serial_ok', !!rt.serial_ok);
+  setBool('serial_ok', !!rt.serial_port_ok);
   document.getElementById('last_serial').textContent = rt.last_serial_rx_ts ? fmtTs(rt.last_serial_rx_ts) : '-';
   document.getElementById('last_serial_age').textContent = serialAge === null ? '' : `${fmtAge(serialAge)} ago`;
-  setBadge('radio_badge', rt.serial_ok ? 'Receiving' : 'No serial', rt.serial_ok ? 'ok' : 'bad');
+  const isFresh = !!rt.packet_fresh;
+  document.getElementById('packet_freshness').textContent = serialAge === null ? 'No packet yet' : `${isFresh ? 'Fresh' : 'Stale'} · ${fmtAge(serialAge)} old`;
+  document.getElementById('packet_freshness').className = 'value ' + (isFresh ? 'ok' : 'bad');
+  const receiverAlive = !!rt.receiver_alive;
+  const receiver = rt.receiver_status || {};
+  const radioReady = !!rt.receiver_radio_ok;
+  document.getElementById('receiver_health').textContent = receiverAlive ? `${radioReady ? 'USB and radio ready' : 'USB alive · radio failed'} · ${receiver.rx_packets || 0} LoRa packets · ${receiver.radio_restarts || 0} restarts` : 'No receiver heartbeat';
+  document.getElementById('receiver_health').className = 'value ' + (receiverAlive && radioReady ? 'ok' : 'warn');
+  setBadge('radio_badge', isFresh ? 'Data fresh' : 'Data stale', isFresh ? 'ok' : 'warn');
   document.getElementById('serial_lines').textContent = fmtNum(rt.serial_lines_seen);
   document.getElementById('parse_drops').textContent = fmtNum(rt.serial_parse_drops);
   document.getElementById('nodes_seen').textContent = fmtNum(rt.nodes_seen);
@@ -196,6 +206,12 @@ function renderStatus(j) {
   renderNodeRows(buildNodeRows(rt.nodes_seen_detail || []));
   if (rt.last_serial_error) {
     showBanner(`Serial warning: ${rt.last_serial_error}`, 'warn');
+  } else if (!rt.serial_port_ok) {
+    showBanner(`USB serial receiver is not connected${rt.last_serial_error ? ': ' + rt.last_serial_error : '.'}`, 'bad');
+  } else if (!rt.receiver_alive) {
+    showBanner('The Heltec receiver heartbeat is missing. Check its USB cable and firmware; sensor data may not be flowing.', 'warn');
+  } else if (!rt.packet_fresh) {
+    showBanner('The receiver is connected, but sensor packets are stale. Check transmitter schedule and LoRa radio settings.', 'warn');
   } else if ((rt.serial_lines_seen || 0) > 0 && (rt.serial_packets_parsed || 0) === 0) {
     showBanner('Raw serial lines are arriving, but none are parsing as packets. Check parsing.mode or the LoRa output format.', 'warn');
   } else if (!mqtt.connected) {

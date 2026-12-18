@@ -51,6 +51,9 @@
       <div class="status-item"><div class="label">Serial</div><div id="serial_status" class="value">-</div></div>
       <div class="status-item"><div class="label">Candidate ports</div><div id="candidate_ports" class="value">-</div></div>
       <div class="status-item"><div class="label">Last packet</div><div id="last_packet" class="value">-</div></div>
+      <div class="status-item"><div class="label">Packet freshness</div><div id="packet_freshness" class="value">-</div></div>
+      <div class="status-item"><div class="label">Heltec receiver</div><div id="receiver_status" class="value">-</div></div>
+      <div class="status-item"><div class="label">MQTT offline queue</div><div id="mqtt_queue" class="value">-</div></div>
       <div class="status-item"><div class="label">Raw lines / parsed / dropped</div><div id="serial_counts" class="value">-</div></div>
       <div class="status-item"><div class="label">Last raw line</div><div id="last_raw_line" class="value">-</div></div>
     </div>
@@ -73,7 +76,7 @@
   <section class="card" aria-label="Recent packets"><h3>Recent packets</h3><pre id="packets" class="console tall">Loading…</pre></section>
 
   <footer class="xt-footer">
-    <span>Xtatech LoRa Bridge · <span data-app-version>v2.1.0</span></span>
+    <span>Xtatech LoRa Bridge · <span data-app-version>v2.2.0</span></span>
     <span>Times in Africa/Johannesburg</span>
   </footer>
 </main>
@@ -120,6 +123,12 @@ function renderSummary(status) {
   document.getElementById('serial_status').className = 'value ' + (rt.serial_ok ? 'ok' : 'bad');
   document.getElementById('candidate_ports').textContent = (rt.serial_candidates || []).join(', ') || '-';
   document.getElementById('last_packet').textContent = rt.last_serial_rx_iso ? `${rt.last_serial_rx_iso} (${fmtAge(lastAge)} ago)` : '-';
+  document.getElementById('packet_freshness').textContent = rt.packet_fresh ? 'Fresh' : (lastAge === null ? 'No packets yet' : 'Stale');
+  document.getElementById('packet_freshness').className = 'value ' + (rt.packet_fresh ? 'ok' : 'warn');
+  const receiver = rt.receiver_status || {};
+  document.getElementById('receiver_status').textContent = rt.receiver_alive ? `${rt.receiver_radio_ok ? 'Radio ready' : 'Radio failed'} · ${receiver.rx_packets || 0} packets · ${receiver.radio_restarts || 0} restarts` : 'No heartbeat';
+  document.getElementById('receiver_status').className = 'value ' + (rt.receiver_alive && rt.receiver_radio_ok ? 'ok' : 'warn');
+  document.getElementById('mqtt_queue').textContent = `${mqtt.offline_queue_depth || 0} queued / ${mqtt.offline_queue_dropped || 0} dropped`;
   document.getElementById('serial_counts').textContent = `${rt.serial_lines_seen || 0} / ${rt.serial_packets_parsed || 0} / ${rt.serial_parse_drops || 0}`;
   document.getElementById('last_raw_line').textContent = rt.last_serial_line || '-';
   renderPortChecks(rt);
