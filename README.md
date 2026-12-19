@@ -91,6 +91,8 @@ serial:
   reconnect_delay_s: 2.0
 ```
 
+When `serial.port` is `auto`, device names and USB metadata are checked first for a Heltec receiver, then for a SenseLoRa/Makerfabs receiver. If neither is identifiable, the bridge tries other available serial adapters as a compatibility fallback. If both named receivers are connected, Heltec is preferred; the SenseLoRa is selected when Heltec is absent or cannot be opened. The selected receiver family and candidate details are shown on Diagnostics.
+
 If several serial devices are connected, select the receiver explicitly. List persistent device paths with:
 
 ```bash

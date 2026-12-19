@@ -753,6 +753,7 @@ class RuntimeStats:
         self.serial_candidates: List[str] = []
         self.serial_candidate_details: List[Dict[str, Any]] = []
         self.serial_open_attempts: List[Dict[str, Any]] = []
+        self.receiver_family: str = "unknown"
         self.serial_lines_seen: int = 0
         self.serial_packets_parsed: int = 0
         self.serial_parse_drops: int = 0
@@ -911,8 +912,8 @@ class DiscoveryPublisher:
             ("mqtt_connected", "MQTT Connected", "mqtt_connected"),
             ("serial_ok", "Serial Port Open", "serial_port_ok"),
             ("packet_fresh", "Packet Fresh", "packet_fresh"),
-            ("receiver_alive", "Heltec Receiver Alive", "receiver_alive"),
-            ("receiver_radio_ok", "Heltec Radio Ready", "receiver_radio_ok"),
+            ("receiver_alive", "LoRa Receiver Alive", "receiver_alive"),
+            ("receiver_radio_ok", "LoRa Radio Ready", "receiver_radio_ok"),
         ]
         for key, name, json_key in bin_sensors:
             object_id = f"{gateway_id.lower()}_{key}"
@@ -1161,6 +1162,17 @@ class SerialBridge:
             "writable": os.access(device, os.W_OK) if exists else False,
         }
 
+    @staticmethod
+    def _receiver_family(item: Dict[str, Any]) -> str:
+        identity = " ".join(str(item.get(key) or "") for key in (
+            "device", "description", "manufacturer", "product", "hwid", "serial_number"
+        )).lower().replace("_", " ").replace("-", " ")
+        if "heltec" in identity or "htit wsl" in identity:
+            return "heltec"
+        if "senselora" in identity or "sense lora" in identity or "makerfabs" in identity:
+            return "senselora"
+        return "unknown"
+
     def _candidate_port_details(self) -> List[Dict[str, Any]]:
         details: List[Dict[str, Any]] = []
         seen = set()
@@ -1204,6 +1216,8 @@ class SerialBridge:
                 })
             add(item)
 
+        for item in details:
+            item["receiver_family"] = self._receiver_family(item)
         return details
 
     def _open_serial_port(self, port: str, baud: int, timeout_s: float):
@@ -1224,6 +1238,10 @@ class SerialBridge:
             return configured_port
 
         details = self._candidate_port_details()
+        # Prefer the Heltec receiver, then the SenseLoRa receiver, then other
+        # serial adapters as a compatibility fallback.
+        priority = {"heltec": 0, "senselora": 1, "unknown": 2}
+        details.sort(key=lambda item: priority.get(item.get("receiver_family", "unknown"), 2))
         candidates = [item["device"] for item in details]
         self.stats.serial_candidates = candidates
         self.stats.serial_candidate_details = details
@@ -1234,6 +1252,8 @@ class SerialBridge:
                 ser.close()
                 attempts.append({"device": candidate, "ok": True, "selected": True, "error": ""})
                 self.stats.serial_open_attempts = attempts
+                selected = next((item for item in details if item["device"] == candidate), {})
+                self.stats.receiver_family = selected.get("receiver_family", "unknown")
                 return candidate
             except serial.SerialException as exc:
                 attempts.append({"device": candidate, "ok": False, "selected": False, "error": str(exc)})
@@ -1272,7 +1292,7 @@ class SerialBridge:
         if configured_port.lower() == "auto":
             try:
                 port = await asyncio.to_thread(self._resolve_port, configured_port, baud, timeout_s)
-                await self.logs.add("INFO", f"Auto-selected LoRa serial port: {port}")
+                await self.logs.add("INFO", f"Auto-selected {self.stats.receiver_family} LoRa receiver serial port: {port}")
             except serial.SerialException as e:
                 msg = str(e)
                 self.stats.mark_serial_error(msg, port_ok=False)
@@ -1478,6 +1498,9 @@ async def heartbeat_task(cfg: Dict[str, Any], mqtt_pub: MqttPublisher, logs: Log
             receiver_stale_s = int(monitoring.get("receiver_status_stale_after_s", 90))
             receiver_status_age_s = int(now_ts() - stats.receiver_status_ts) if stats.receiver_status_ts else None
             receiver_radio_ok = bool(receiver_status.get("radio_ok")) if (receiver_status := dict(stats.receiver_status)) else False
+            if stats.receiver_family == "senselora":
+                receiver_status_age_s = serial_line_age_s
+                receiver_radio_ok = bool(stats.last_serial_port_ok and packet_age_s is not None and packet_age_s <= stale_after_s)
             disk = shutil.disk_usage("/")
             payload = {
                 "gateway_id": gw_id,
@@ -1488,13 +1511,14 @@ async def heartbeat_task(cfg: Dict[str, Any], mqtt_pub: MqttPublisher, logs: Log
                 "mqtt_connected": mqtt_pub.connected(),
                 "serial_ok": bool(stats.last_serial_port_ok),  # Backward-compatible alias for port open.
                 "serial_port_ok": bool(stats.last_serial_port_ok),
+                "receiver_family": stats.receiver_family,
                 "packet_fresh": packet_age_s is not None and packet_age_s <= stale_after_s,
                 "packet_stale_after_s": stale_after_s,
                 "packet_age_s": packet_age_s,
                 "stale_nodes": [node_id for node_id, seen_ts in stats.nodes_seen.items() if now_ts() - seen_ts > node_stale_after_s],
                 "node_stale_after_s": node_stale_after_s,
                 "serial_line_age_s": serial_line_age_s,
-                "receiver_alive": receiver_status_age_s is not None and receiver_status_age_s <= receiver_stale_s,
+                "receiver_alive": bool(stats.last_serial_port_ok) if stats.receiver_family == "senselora" else receiver_status_age_s is not None and receiver_status_age_s <= receiver_stale_s,
                 "receiver_status_age_s": receiver_status_age_s,
                 "last_serial_rx_ts": stats.last_serial_rx_ts or None,
                 "last_serial_rx_iso": stats.last_serial_rx_iso or None,
@@ -1677,6 +1701,13 @@ async def build_status_payload() -> Dict[str, Any]:
     packet_stale_after_s = int(monitoring.get("packet_stale_after_s", 1800))
     node_stale_after_s = int(monitoring.get("node_stale_after_s", packet_stale_after_s))
     receiver_stale_after_s = int(monitoring.get("receiver_status_stale_after_s", 90))
+    if stats.receiver_family == "senselora":
+        receiver_age_s = int(now_ts() - stats.last_serial_line_ts) if stats.last_serial_line_ts else None
+    receiver_alive = (bool(stats.last_serial_port_ok) if stats.receiver_family == "senselora"
+                      else receiver_age_s is not None and receiver_age_s <= receiver_stale_after_s)
+    receiver_radio_ok = (bool(stats.last_serial_port_ok and packet_age_s is not None and packet_age_s <= packet_stale_after_s)
+                         if stats.receiver_family == "senselora"
+                         else bool(stats.receiver_status.get("radio_ok", False)))
 
     return {
         "controller": {
@@ -1708,9 +1739,10 @@ async def build_status_payload() -> Dict[str, Any]:
             "stale_nodes": [node_id for node_id, seen_ts in stats.nodes_seen.items() if now_ts() - seen_ts > node_stale_after_s],
             "node_stale_after_s": node_stale_after_s,
             "receiver_status": dict(stats.receiver_status),
+            "receiver_family": stats.receiver_family,
             "receiver_status_age_s": receiver_age_s,
-            "receiver_alive": receiver_age_s is not None and receiver_age_s <= receiver_stale_after_s,
-            "receiver_radio_ok": bool(stats.receiver_status.get("radio_ok", False)),
+            "receiver_alive": receiver_alive,
+            "receiver_radio_ok": receiver_radio_ok,
             "active_serial_port": stats.active_serial_port,
             "serial_candidates": stats.serial_candidates,
             "serial_candidate_details": stats.serial_candidate_details,
@@ -1747,6 +1779,7 @@ async def readyz():
         "mqtt_connected": mqtt_connected,
         "serial_port_ok": serial_port_ok,
         "receiver_alive": receiver_alive,
+        "receiver_family": runtime_status.get("receiver_family", "unknown"),
         "receiver_radio_ok": receiver_radio_ok,
         "packet_fresh": packet_fresh,
         "packet_age_s": runtime_status.get("packet_age_s"),
