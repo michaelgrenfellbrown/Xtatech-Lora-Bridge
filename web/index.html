@@ -85,8 +85,8 @@
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Status</th><th>Node</th><th>Last live beacon</th><th>Age</th><th class="num">Action</th></tr></thead>
-        <tbody id="node_rows"><tr><td class="empty" colspan="5">No nodes seen yet.</td></tr></tbody>
+        <thead><tr><th>Status</th><th>RSSI</th><th>Node</th><th>Last live beacon</th><th>Age</th><th class="num">Action</th></tr></thead>
+        <tbody id="node_rows"><tr><td class="empty" colspan="6">No nodes seen yet.</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -239,7 +239,8 @@ function buildNodeRows(nodes) {
       byNode.set(nodeId, {
         node_id: nodeId,
         last_seen_ts: pkt.ts || 0,
-        age_s: pkt.ts ? Math.floor(Date.now() / 1000 - Number(pkt.ts)) : null
+        age_s: pkt.ts ? Math.floor(Date.now() / 1000 - Number(pkt.ts)) : null,
+        rssi: pkt.payload?.rssi ?? null
       });
     }
   }
@@ -272,7 +273,7 @@ function renderNodeRows(nodes) {
   body.innerHTML = '';
   renderNodeCounts(nodes);
   if (!nodes.length) {
-    body.innerHTML = '<tr><td class="empty" colspan="5">No nodes seen yet.</td></tr>';
+    body.innerHTML = '<tr><td class="empty" colspan="6">No nodes seen yet.</td></tr>';
     return;
   }
 
@@ -281,6 +282,7 @@ function renderNodeRows(nodes) {
     const nodeId = node.node_id || '-';
     const st = nodeState(node.age_s);
     const stateCell = document.createElement('td');
+    const rssiCell = document.createElement('td');
     const nodeCell = document.createElement('td');
     const lastSeenCell = document.createElement('td');
     const ageCell = document.createElement('td');
@@ -291,6 +293,8 @@ function renderNodeRows(nodes) {
     pill.className = `pill ${st.cls}`;
     pill.textContent = st.label;
     stateCell.appendChild(pill);
+    rssiCell.className = 'nowrap muted';
+    rssiCell.textContent = node.rssi === null || node.rssi === undefined || node.rssi === '' ? '-' : `${node.rssi} dBm`;
     nodeCell.className = 'strong';
     nodeCell.textContent = nodeId;
     lastSeenCell.className = 'nowrap';
@@ -306,7 +310,7 @@ function renderNodeRows(nodes) {
     removeButton.addEventListener('click', () => removeNode(nodeId));
     actionCell.appendChild(removeButton);
 
-    tr.append(stateCell, nodeCell, lastSeenCell, ageCell, actionCell);
+    tr.append(stateCell, rssiCell, nodeCell, lastSeenCell, ageCell, actionCell);
     body.appendChild(tr);
   }
 }

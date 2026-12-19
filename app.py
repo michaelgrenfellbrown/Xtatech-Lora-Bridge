@@ -760,6 +760,7 @@ class RuntimeStats:
         self.receiver_status_ts: float = 0.0
         self.last_stale_warning_ts: float = 0.0
         self.nodes_seen: Dict[str, float] = {}
+        self.node_rssi: Dict[str, Any] = {}
 
     def mark_serial_open(self, port: str):
         self.last_serial_port_ok = True
@@ -775,7 +776,7 @@ class RuntimeStats:
         self.last_serial_error = ""
         self.serial_lines_seen += 1
 
-    def mark_serial_rx(self, node_id: str):
+    def mark_serial_rx(self, node_id: str, rssi: Any = None):
         t = now_ts()
         self.last_serial_rx_ts = t
         self.last_serial_rx_iso = now_iso_utc()
@@ -784,6 +785,8 @@ class RuntimeStats:
         self.serial_packets_parsed += 1
         if not is_unknown_node_id(node_id):
             self.nodes_seen[node_id] = t
+            if rssi is not None:
+                self.node_rssi[node_id] = rssi
 
     def mark_serial_parse_drop(self):
         self.serial_parse_drops += 1
@@ -1341,7 +1344,7 @@ class SerialBridge:
                     if rssi is not None:
                         payload["rssi"] = rssi
 
-                self.stats.mark_serial_rx(node_id)
+                self.stats.mark_serial_rx(node_id, payload.get("rssi"))
 
                 node_state_topic = f"{base_topic}/{node_id}/state"
                 self.mqtt.discovery.maybe_publish_node(node_id, node_state_topic)
@@ -1665,7 +1668,7 @@ async def build_status_payload() -> Dict[str, Any]:
     port = int(web.get("port", 0) or 0)
     scheme = web_scheme(cfg)
     nodes_seen = [
-        {"node_id": node_id, "last_seen_ts": ts, "age_s": int(now_ts() - ts)}
+        {"node_id": node_id, "last_seen_ts": ts, "age_s": int(now_ts() - ts), "rssi": stats.node_rssi.get(node_id)}
         for node_id, ts in sorted(stats.nodes_seen.items(), key=lambda item: item[1], reverse=True)
     ]
     monitoring = cfg.get("monitoring", {}) or {}
@@ -1890,6 +1893,7 @@ async def api_delete_node(node_id: str, request: Request):
     existed = node_id in stats.nodes_seen
     if existed:
         del stats.nodes_seen[node_id]
+        stats.node_rssi.pop(node_id, None)
         await logs.add("INFO", f"Node removed from seen list: {node_id}")
     return {"ok": True, "removed": existed, "node_id": node_id}
 
