@@ -63,7 +63,7 @@
         <div class="status-item"><div class="label">Last packet</div><div id="last_serial" class="value">-</div><div id="last_serial_age" class="sub"></div></div>
         <div class="status-item"><div class="label">USB serial port</div><div id="serial_ok" class="value">-</div></div>
         <div class="status-item"><div class="label">Data freshness</div><div id="packet_freshness" class="value">-</div></div>
-        <div class="status-item"><div class="label">Heltec receiver</div><div id="receiver_health" class="value">-</div></div>
+        <div class="status-item"><div class="label">LoRa receiver</div><div id="receiver_health" class="value">-</div></div>
       </div>
     </div>
 
@@ -191,8 +191,9 @@ function renderStatus(j) {
   document.getElementById('packet_freshness').className = 'value ' + (isFresh ? 'ok' : 'bad');
   const receiverAlive = !!rt.receiver_alive;
   const receiver = rt.receiver_status || {};
+  const receiverName = rt.receiver_family === 'heltec' ? 'Heltec' : (rt.receiver_family === 'senselora' ? 'SenseLoRa' : 'LoRa');
   const radioReady = !!rt.receiver_radio_ok;
-  document.getElementById('receiver_health').textContent = receiverAlive ? `${radioReady ? 'USB and radio ready' : 'USB alive · radio failed'} · ${receiver.rx_packets || 0} LoRa packets · ${receiver.radio_restarts || 0} restarts` : 'No receiver heartbeat';
+  document.getElementById('receiver_health').textContent = receiverAlive ? `${radioReady ? 'USB and radio ready' : 'USB connected · no fresh packet'} · ${receiver.rx_packets || 0} LoRa packets · ${receiver.radio_restarts || 0} restarts` : `${receiverName} receiver not reporting`;
   document.getElementById('receiver_health').className = 'value ' + (receiverAlive && radioReady ? 'ok' : 'warn');
   setBadge('radio_badge', isFresh ? 'Data fresh' : 'Data stale', isFresh ? 'ok' : 'warn');
   document.getElementById('serial_lines').textContent = fmtNum(rt.serial_lines_seen);
@@ -209,7 +210,7 @@ function renderStatus(j) {
   } else if (!rt.serial_port_ok) {
     showBanner(`USB serial receiver is not connected${rt.last_serial_error ? ': ' + rt.last_serial_error : '.'}`, 'bad');
   } else if (!rt.receiver_alive) {
-    showBanner('The Heltec receiver heartbeat is missing. Check its USB cable and firmware; sensor data may not be flowing.', 'warn');
+    showBanner(`${receiverName} receiver is not reporting. Check the active serial port and USB connection.`, 'warn');
   } else if (!rt.packet_fresh) {
     showBanner('The receiver is connected, but sensor packets are stale. Check transmitter schedule and LoRa radio settings.', 'warn');
   } else if ((rt.serial_lines_seen || 0) > 0 && (rt.serial_packets_parsed || 0) === 0) {

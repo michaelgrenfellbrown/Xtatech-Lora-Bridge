@@ -22,7 +22,7 @@
       var mqttEl = document.getElementById('xt_health_mqtt');
       if (mqttEl) mqttEl.title = mqtt.connected ? 'Connected to ' + mqtt.host + ':' + mqtt.port : 'Disconnected';
       var serEl = document.getElementById('xt_health_serial');
-      if (serEl) serEl.title = rt.active_serial_port ? 'Port ' + rt.active_serial_port + '; last packet age: ' + (rt.packet_age_s ?? 'unknown') + 's; Heltec receiver ' + (rt.receiver_alive ? 'alive' : 'not reporting') : (rt.last_serial_error || 'No serial port');
+      if (serEl) serEl.title = rt.active_serial_port ? 'Port ' + rt.active_serial_port + '; last packet age: ' + (rt.packet_age_s ?? 'unknown') + 's; ' + (rt.receiver_family || 'LoRa') + ' receiver ' + (rt.receiver_alive ? 'alive' : 'not reporting') : (rt.last_serial_error || 'No serial port');
     } catch (e) {
       setPill('xt_health_mqtt', '', 'MQTT');
       setPill('xt_health_serial', '', 'Serial');

@@ -91,7 +91,7 @@ serial:
   reconnect_delay_s: 2.0
 ```
 
-When `serial.port` is `auto`, device names and USB metadata are checked first for a Heltec receiver, then for a SenseLoRa/Makerfabs receiver. If neither is identifiable, the bridge tries other available serial adapters as a compatibility fallback. If both named receivers are connected, Heltec is preferred; the SenseLoRa is selected when Heltec is absent or cannot be opened. The selected receiver family and candidate details are shown on Diagnostics.
+When `serial.port` is `auto`, device names and USB metadata are checked first for a Heltec receiver, then for a SenseLoRa/Makerfabs receiver. On Raspberry Pi, automatic selection ignores the built-in UART (such as `/dev/ttyS0`) so it cannot be mistaken for the USB receiver. If both named receivers are connected, Heltec is preferred; the SenseLoRa is selected when Heltec is absent or cannot be opened. The selected receiver family and candidate details are shown on Diagnostics. Set `serial.port` to an explicit path only when intentionally using a UART.
 
 If several serial devices are connected, select the receiver explicitly. List persistent device paths with:
 
@@ -103,7 +103,7 @@ Set `serial.port` to the full path shown, or use a device path such as `/dev/tty
 
 ### Packet freshness and watchdog
 
-The bridge now separates serial-port presence, Heltec receiver heartbeat, and accepted sensor packet freshness. The default watchdog reports stale packets and does not reboot the Pi, since sensors may report infrequently. Set `monitoring.packet_stale_after_s` and `monitoring.node_stale_after_s` longer than the normal reporting interval for your slowest sensors.
+The bridge now separates serial-port presence, receiver health, and accepted sensor packet freshness. Heltec receiver heartbeat data is used when available; SenseLoRa health is inferred from the serial connection and recent packets. The default watchdog reports stale packets and does not reboot the Pi, since sensors may report infrequently. Set `monitoring.packet_stale_after_s` and `monitoring.node_stale_after_s` longer than the normal reporting interval for your slowest sensors.
 
 ```yaml
 watchdog:

@@ -1169,7 +1169,8 @@ class SerialBridge:
         )).lower().replace("_", " ").replace("-", " ")
         if "heltec" in identity or "htit wsl" in identity:
             return "heltec"
-        if "senselora" in identity or "sense lora" in identity or "makerfabs" in identity:
+        if ("senselora" in identity or "sense lora" in identity or "makerfabs" in identity
+                or item.get("vid") == 0x2E8A):  # RP2040 USB vendor ID used by SenseLoRa.
             return "senselora"
         return "unknown"
 
@@ -1238,6 +1239,12 @@ class SerialBridge:
             return configured_port
 
         details = self._candidate_port_details()
+        if Path("/dev").exists():
+            # Avoid selecting the Raspberry Pi's built-in UART (often ttyS0)
+            # as the receiver. Explicit serial.port values can still use UART.
+            details = [item for item in details if (
+                item.get("source") in {"by-id", "list_ports_usb"} or item.get("vid") is not None
+            )]
         # Prefer the Heltec receiver, then the SenseLoRa receiver, then other
         # serial adapters as a compatibility fallback.
         priority = {"heltec": 0, "senselora": 1, "unknown": 2}
@@ -1262,7 +1269,8 @@ class SerialBridge:
         self.stats.serial_open_attempts = attempts
         checked = ", ".join(candidates) if candidates else "none"
         raise serial.SerialException(
-            f"serial.port is set to auto, but no usable USB serial port was found. Checked: {checked}"
+            f"serial.port is set to auto, but no USB LoRa receiver port was found. Checked: {checked}. "
+            "Connect the receiver over USB or set serial.port to an explicit device path."
         )
 
     async def run_forever(self) -> None:
